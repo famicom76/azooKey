@@ -96,6 +96,8 @@ private struct PressLifecycle: Sendable {
 
     // Pointers
     var flickStartLocation: CGPoint?
+    // TurnFlick: trajectory points recorded during a flick press
+    var flickTrajectory: [CGPoint] = []
     var doublePress = DoublePressTracker()
     enum Outcome: Sendable, Equatable {
         case linearVariation
@@ -118,6 +120,7 @@ private struct PressLifecycle: Sendable {
         state = .idle
         mode = .none
         flickStartLocation = nil
+        flickTrajectory = []
         lockedOutcome = nil
 
         if !preserveDoublePress {
@@ -169,6 +172,39 @@ public struct UnifiedGenericKeyView<Extension: ApplicationSpecificKeyboardViewEx
     private func flickMap() -> [FlickDirection: UnifiedVariation] { model.getFlickVariationMap(variableStates: variableStates) }
 
     private func variation(for direction: FlickDirection) -> UnifiedVariation? { flickMap()[direction] }
+
+    // MARK: TurnFlick
+
+    /// Returns the string when `actions` consists of exactly one `.input` action.
+    private func singleInputString(of actions: [ActionType]) -> String? {
+        guard actions.count == 1, case let .input(string, _) = actions[0] else {
+            return nil
+        }
+        return string
+    }
+
+    /// Interprets the recorded trajectory as a turn-flick stroke.
+    /// Returns a replacement string only for a multi-token stroke whose result
+    /// differs from the normal flick result; otherwise returns nil so the
+    /// caller falls back to the default behavior.
+    private func turnFlickInterpretation(normalResult: String?) -> String? {
+        guard TurnFlickSettings.isEnabled,
+              let normalResult,
+              let center = singleInputString(of: model.pressActions(variableStates: variableStates)),
+              TurnFlickCore.rows[center] != nil else {
+            return nil
+        }
+        let tokens = TurnFlickCore.tokenize(points: lifecycle.flickTrajectory)
+        // A stroke with fewer than two tokens is a tap or a plain flick.
+        guard tokens.count >= 2 else {
+            return nil
+        }
+        let result = TurnFlickCore.interpret(row: center, tokens: tokens)
+        guard !result.isEmpty, result != normalResult else {
+            return nil
+        }
+        return result
+    }
 
     private func linearVariations() -> (arr: [QwertyVariationsModel.VariationElement], direction: VariationsViewDirection) { model.getLinearVariations(variableStates: variableStates) }
 
@@ -241,6 +277,14 @@ public struct UnifiedGenericKeyView<Extension: ApplicationSpecificKeyboardViewEx
             onChanged: { value in
                 // Enable only when flick variations exist
                 guard !self.flickMap().isEmpty else { return }
+                // TurnFlick: record the stroke trajectory for interpretation on release
+                // (the buffer is cleared by PressLifecycle.reset on end/cancel)
+                if TurnFlickSettings.isEnabled {
+                    if case .idle = lifecycle.state {
+                        self.lifecycle.flickTrajectory.removeAll()
+                    }
+                    self.lifecycle.flickTrajectory.append(value.location)
+                }
                 if lifecycle.mode == .none {
                     lifecycle.mode = .flick
                 }
@@ -417,7 +461,12 @@ public struct UnifiedGenericKeyView<Extension: ApplicationSpecificKeyboardViewEx
                     self.action.registerActions(self.model.pressActions(variableStates: variableStates), variableStates: variableStates)
                 case let .flickOneSuggested(direction, _):
                     if let v = variation(for: direction) {
-                        self.action.registerActions(v.pressActions, variableStates: variableStates)
+                        // TurnFlick: a turned stroke replaces the plain flick result
+                        if let turnFlickResult = self.turnFlickInterpretation(normalResult: singleInputString(of: v.pressActions)) {
+                            self.action.registerActions([.input(turnFlickResult)], variableStates: variableStates)
+                        } else {
+                            self.action.registerActions(v.pressActions, variableStates: variableStates)
+                        }
                     }
                 case .longPressed:
                     break
